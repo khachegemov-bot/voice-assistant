@@ -104,3 +104,35 @@ def test_live_tail_has_no_trailing_period():
     """Точка на конце живого хвоста чаще всего «прыгает» — её не показываем."""
     _, lives, _ = run(SENTENCES)
     assert all(not tail.endswith(".") for tail in lives)
+
+
+class TailASR(FakeASR):
+    """Как настоящая модель с числами: «ninety-five percent» пишет одним словом «95%», но если буфер
+    начинается посреди него, конец слышит отдельным словом «percent»."""
+
+    def recognize(self, lang, audio):
+        heard, lp = super().recognize(lang, audio)
+        start = round((float(audio[0]) - OFFSET) * SCALE) / RATE
+        end = start + len(audio) / RATE
+        for w, t0, t1 in self.words:
+            if w == "95%." and t0 < start < t1 - 0.2 and end >= t1:
+                heard = [("percent.", 0.0)] + heard
+        return heard, lp
+
+
+def test_long_last_word_is_not_heard_twice():
+    """Фраза засчитана на паузе, последнее «слово» длинное — его конец не должен распознаться ещё раз
+    (было: «for 95%. percent.» → в переводе «на 95%. процент.»)."""
+    words = [("He's", 0.5, 0.8), ("getting", 0.9, 1.3), ("kicked", 1.4, 1.8), ("for", 1.9, 2.1),
+             ("95%.", 2.2, 3.4), ("Then", 3.75, 4.05), ("stop.", 4.15, 4.55)]
+    total = int(7.5 * RATE)
+    audio = (np.arange(total) / SCALE + OFFSET).astype(np.float32)
+    committed = []
+    sr = StreamRecognizer(TailASR(words), "en", committed.append, lambda tail: None, floor=0.0)
+    sr.vad = FakeVAD(words)
+    sr.STEP = 0.5
+    for i in range(0, total, 800):
+        sr.feed(audio[i:i + 800])
+        sr.step()
+    sr.finish()
+    assert " ".join(committed) == "He's getting kicked for 95%. Then stop."

@@ -7,6 +7,7 @@
   по тому, как он звучит, а не по громкости. Тихая речь больше не принимается за тишину.
 """
 import threading
+import time
 import wave
 from pathlib import Path
 
@@ -178,6 +179,35 @@ class MicStream:
         if self.stream is not None:
             self.stream.stop()
             self.stream.close()
+
+
+# ─────────────────────────── звук ноутбука (soundcard) ───────────────────────────
+
+def fix_soundcard_silence(recorder_cls):
+    """soundcard считает тишиной (и дописывает нули) любое ожидание звука дольше ~40 мс — даже если поток
+    просто не получал управления (грузилась модель), а звук всё это время копился в буфере Windows. Тогда
+    посреди речи появлялась лишняя пауза (на проверке — 0,3–0,5 с лишнего звука за 6 с). Теперь тишина —
+    только если звука в буфере действительно нет. recorder_cls — soundcard.mediafoundation._Recorder."""
+    if getattr(recorder_cls, "_silence_fixed", False):
+        return
+    original = recorder_cls._record_chunk
+
+    def record_chunk(self):
+        default_period, min_period = self.deviceperiod
+        while self._capture_available_frames() == 0:
+            if self._idle_start_time is None:
+                self._idle_start_time = time.perf_counter_ns()
+            time.sleep(min_period / 4)
+            if self._capture_available_frames():
+                break                                         # звук есть — поток просто стоял, читаем его
+            idle_ns = time.perf_counter_ns() - self._idle_start_time
+            if idle_ns / 1e9 > default_period * 4:            # звука действительно нет — тишина
+                self._idle_start_time += idle_ns
+                return np.zeros(int(self.samplerate * idle_ns / 1e9) * len(set(self.channelmap)), np.float32)
+        return original(self)
+
+    recorder_cls._record_chunk = record_chunk
+    recorder_cls._silence_fixed = True
 
 
 # ─────────────────────────── записи для проверки качества ───────────────────────────

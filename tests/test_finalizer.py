@@ -36,7 +36,8 @@ class FakeASR:
         heard = []
         for w, t0, t1 in self.words:
             a, b = int(t0 * RATE), int(t1 * RATE)
-            i = int(np.searchsorted(idx, a))
+            hits = np.flatnonzero(idx == a)             # (не searchsorted: в тихих паузах звук — нули)
+            i = int(hits[0]) if hits.size else len(idx)
             j = i + (b - a)
             if i < len(idx) and idx[i] == a and j < len(idx) and idx[j] == b:   # слово целиком и подряд
                 heard.append((w, i / RATE))
@@ -93,6 +94,63 @@ def test_speech_without_long_pauses():
     long = " ".join(f"слово{n}" for n in range(70)) + "."
     text, _, _ = run([long])
     assert text == long
+
+
+def growing(sentences, pause_after: int):
+    """Запись, которая ещё идёт: сначала слышно только pause_after предложений и тишину после них."""
+    words = script(sentences)
+    total = int((words[-1][2] + 1.0) * RATE) // VAD_HOP * VAD_HOP
+    audio = (np.arange(total) / SCALE + OFFSET).astype(np.float32)
+    probs = vad_probs(words, total)
+    t = np.arange(total) / RATE
+    voiced = np.zeros(total, bool)
+    for _, t0, t1 in words:
+        voiced |= (t >= t0 - 0.05) & (t <= t1 + 0.05)
+    audio[~voiced] = 0.0                             # паузы — тишина (хвост заранее распознаётся только в тишине)
+    first = script(sentences[:pause_after])
+    cut = int((first[-1][2] + 0.8) * RATE) // VAD_HOP * VAD_HOP          # 0,8 с тишины после фразы
+    sr = SimpleNamespace(all_audio=[audio[:cut]], vad_probs=probs[:cut // VAD_HOP], detect=False, lang="ru")
+    return sr, audio, probs, cut, words
+
+
+def wait_spec(fin):
+    deadline = time.time() + 5
+    while time.time() < deadline and fin.spec is None:
+        time.sleep(0.05)
+
+
+def test_tail_recognized_during_pause_is_ready_at_stop():
+    """Человек замолчал и нажал «стоп» — хвост уже распознан в паузе, после «стоп» модель не нужна."""
+    sr, _audio, _probs, _cut, words = growing(SENTENCES[:2], 2)
+    asr = FakeASR(words)
+    fin = Finalizer(asr, sr)
+    fin.start()
+    wait_spec(fin)
+    calls = asr.calls
+    assert fin.finish() == " ".join(SENTENCES[:2])
+    assert asr.calls == calls
+
+
+def test_speech_after_pause_is_not_lost():
+    """В паузе хвост распознан, но потом человек заговорил снова — новые слова не теряются."""
+    sr, audio, probs, cut, words = growing(SENTENCES[:3], 2)
+    fin = Finalizer(FakeASR(words), sr)
+    fin.start()
+    wait_spec(fin)
+    sr.all_audio.append(audio[cut:])
+    sr.vad_probs = probs
+    assert fin.finish() == " ".join(SENTENCES[:3])
+
+
+def test_no_early_tail_when_only_silero_hears_silence():
+    """Очень тихие слова Silero может принять за тишину — но громкость не упала, значит, это не пауза."""
+    sr, _audio, _probs, _cut, words = growing(SENTENCES[:2], 2)
+    sr.all_audio = [(np.arange(len(sr.all_audio[0])) / SCALE + OFFSET).astype(np.float32)]   # «тишина» не тихая
+    fin = Finalizer(FakeASR(words), sr)
+    fin.start()
+    time.sleep(1.0)
+    assert fin.spec_job is None
+    assert fin.finish() == " ".join(SENTENCES[:2])
 
 
 def test_does_not_run_while_language_unknown():

@@ -36,7 +36,22 @@ if sys.stdout is None:
     print("\n=====", dt.datetime.now().strftime("%d.%m.%Y %H:%M:%S"), "=====", flush=True)
 
 import warnings
-warnings.filterwarnings("ignore", message="data discontinuity")   # безобидно, но засоряет журнал
+
+# Библиотека записи звука ноутбука (soundcard) сообщает о каждом пропуске звука («data discontinuity») и сама
+# включает эти сообщения заново, так что фильтр warnings их не убирал — журнал засорялся. Теперь пропуски
+# считаем и пишем одной строкой в конце записи (см. LectureListener._feed_system).
+CAPTURE_GAPS = [0]
+_show_warning = warnings.showwarning
+
+
+def _show_warning_or_count(message, category, filename, lineno, file=None, line=None):
+    if "data discontinuity" in str(message):
+        CAPTURE_GAPS[0] += 1
+        return
+    _show_warning(message, category, filename, lineno, file, line)
+
+
+warnings.showwarning = _show_warning_or_count
 
 # Python 3.12 узнаёт сведения о системе через WMI, и если это впервые происходит не в главном
 # потоке (так делает библиотека захвата звука при первом Alt+X), программа аварийно падает.
@@ -63,6 +78,19 @@ if sys.stderr is not None:
 
 import customtkinter as ctk
 
+# Windows иногда на миг не может назвать масштаб экрана (монитор гаснет или переподключается) — customtkinter
+# получает масштаб 0, и окно рушится: деление на ноль, картинки нулевого размера (так было в журнале).
+# Такой ответ пропускаем — остаётся прежний масштаб.
+_window_dpi_scaling = ctk.ScalingTracker.get_window_dpi_scaling
+
+
+def _safe_window_dpi_scaling(cls, window) -> float:
+    value = _window_dpi_scaling(window)
+    return value if value > 0 else cls.window_dpi_scaling_dict.get(window, 1.0)
+
+
+ctk.ScalingTracker.get_window_dpi_scaling = classmethod(_safe_window_dpi_scaling)
+
 import ctranslate2
 import numpy as np
 import pyperclip
@@ -72,14 +100,15 @@ import sounddevice as sd
 from PIL import Image, ImageDraw
 
 from dsp import RATE, rms, spectral_filter, squeeze_pauses
+from live_translation import LiveTranslation, assign_segments
 from recognition import LANG_NAMES, Finalizer, Recognizers, StreamRecognizer, log, run_stream
 from textproc import (append_piece, apply_replacements, ends_with_stop_word, is_filler, parse_replacements,
-                      parse_stop_words, split_sentences, strip_stop_word, tidy)
+                      parse_stop_words, split_sentences, strip_stop_word, tidy, to_formal_you)
 
 user32, kernel32 = ctypes.windll.user32, ctypes.windll.kernel32
 
 APP_TITLE = "Голосовой помощник"
-APP_VERSION = "1.9.0"
+APP_VERSION = "1.10.0"
 HISTORY_MAX = 10
 
 
@@ -262,8 +291,8 @@ class Translator:
         self.on_status = on_status
         self.online_failed_at = 0.0
 
-    def _online(self, text: str) -> str:
-        """Google Переводчик. Текст уходит в теле запроса (не в адресе)."""
+    def _online(self, text: str) -> list[tuple[str, str]]:
+        """Google Переводчик: куски ответа (перевод, оригинал) — по предложениям. Текст уходит в теле запроса."""
         import urllib.parse
         import urllib.request
         req = urllib.request.Request(
@@ -271,9 +300,9 @@ class Translator:
             headers={"User-Agent": "Mozilla/5.0", "Content-Type": "application/x-www-form-urlencoded"})
         with urllib.request.urlopen(req, timeout=4) as r:
             res = json.loads(r.read().decode("utf-8"))
-        return "".join(part[0] for part in res[0] if part[0]).strip()
+        return [(part[0], part[1] or "") for part in res[0] if part[0]]
 
-    def _online_retry(self, text: str) -> str:
+    def _online_retry(self, text: str) -> list[tuple[str, str]]:
         """Google иногда отвечает «слишком много запросов» (429) или временной ошибкой сервера — обычно это
         на секунду-две; пробуем ещё раз, прежде чем переходить на офлайн-перевод (он заметно буквальнее)."""
         import urllib.error
@@ -286,19 +315,23 @@ class Translator:
             time.sleep(2)
             return self._online(text)
 
-    def translate(self, sentences: list[str], online: bool) -> str:
+    def translate_parts(self, sentences: list[str], online: bool) -> list[str]:
+        """Перевод каждого предложения (одним запросом) — для субтитров, где предложение может перевестись заново."""
         if online and time.time() - self.online_failed_at > self.RETRY_ONLINE_AFTER:
             try:
-                out = self._online_retry(" ".join(sentences))
+                parts = assign_segments(self._online_retry(" ".join(sentences)), sentences)
                 if self.online_failed_at:
                     self.online_failed_at = 0.0
                     self.on_status("online")
-                return out
+                return parts
             except Exception as e:
                 log("!! онлайн-перевод не удался, перевожу офлайн:", e)
                 self.online_failed_at = time.time()
                 self.on_status("offline_fallback")
-        return self.offline(sentences)
+        return self.offline_parts(sentences)
+
+    def translate(self, sentences: list[str], online: bool) -> str:
+        return " ".join(p for p in self.translate_parts(sentences, online) if p).strip()
 
     def translate_long(self, text: str, online: bool) -> str:
         """Длинный текст: режем по предложениям на куски до ~1500 знаков и переводим подряд."""
@@ -329,13 +362,16 @@ class Translator:
             self.encode = lambda s: sp.encode(s, out_type=str)
             self.decode = sp.decode
 
-    def offline(self, sentences: list[str]) -> str:
+    def offline_parts(self, sentences: list[str]) -> list[str]:
         with self.lock:
             if self.tr is None:
                 self._load()
             res = self.tr.translate_batch([self.encode(s) for s in sentences],
                                           beam_size=4, max_decoding_length=256)
-        return " ".join(self.decode(r.hypotheses[0]) for r in res)
+        return [self.decode(r.hypotheses[0]) for r in res]
+
+    def offline(self, sentences: list[str]) -> str:
+        return " ".join(self.offline_parts(sentences))
 
 
 # ─────────────────────────── Windows ───────────────────────────
@@ -653,7 +689,7 @@ class Dictation:
             sr.keep_all = True
             if self.app.vad is not None:
                 sr.vad = self.app.vad.new_stream()
-                sr.detect = self.app.settings.get("lang") == "auto"     # язык — по голосу
+                sr.detect = sr.auto = self.app.settings.get("lang") == "auto"     # язык — по голосу
                 sr.on_lang = lambda new: self._say(session, "dict_lang", new)
             sr.STEP = 0.5          # диктовке — обновляем чаще (куски не укорачиваем: иначе рвутся предложения)
             sr.fast_step = 0.35    # пока буфер короткий (< 6 с) — ещё чаще: слова появляются без «замираний»
@@ -776,7 +812,9 @@ def safe_filename(name: str) -> str:
 
 
 class LectureListener:
-    """Alt+X: слушать лекцию и записывать текст вживую; Alt+X ещё раз — стоп и перевод целиком.
+    """Alt+X: слушать лекцию и записывать текст вживую (английский — сразу с переводом); Alt+X ещё раз —
+    пауза (текст сохраняется в файл), ещё раз — запись продолжается в том же окне и том же файле.
+    Лекция заканчивается крестиком в окне: перевод дописывается и сохраняется окончательно.
 
     Источники звука:
       system — весь звук ноутбука;
@@ -791,87 +829,154 @@ class LectureListener:
         self.active = False
         self.session = 0
         self.boost = 1.0        # во сколько раз приглушена программа (запись усиливаем обратно)
+        self.live_tr = None     # перевод по ходу (только английские лекции)
+        self._last = ("", "")   # последний текст лекции и живой хвост — для обновления субтитров
+        self.text = ""          # весь английский (или русский) текст лекции — копится через паузы
+        self.path = None        # файл лекции: один на лекцию, перезаписывается на каждой паузе
+        self.segment = None     # поток текущего отрезка записи (между паузами)
+        self.link_audio = None  # ссылка на запись: звук скачан один раз, после паузы — с того же места
+        self.link_pos = 0
 
+    # ---------- лекция: старт, пауза, продолжение, конец ----------
     def start(self, source: str, target=None, lang: str = "en"):
-        self.active = True
+        """Новая лекция (с чистой страницы) — и сразу запись."""
         self.session += 1
+        session = self.session
         self.source, self.target, self.lang = source, target, lang
         self.title = {"system": "Звук ноутбука", "app": str(target[0]) if target else "",
                       "link": "Ссылка"}.get(source, "")
-        threading.Thread(target=self._run, args=(self.session,), daemon=True, name="lecture").start()
+        self.text, self._last, self.path = "", ("", ""), None
+        self.link_audio, self.link_pos = None, 0
+        self.started_at = dt.datetime.now()
+        self.live_tr = None
+        if lang == "en":                                 # английский — переводим по ходу (субтитры)
+            self.live_tr = LiveTranslation(
+                lambda batch: self.app.translator.translate_parts(batch, online=self.app.settings["tr_online"]),
+                lambda: self._update(*self._last) if self.session == session else None,
+                postprocess=to_formal_you)               # Google сам выбирает «ты» или «вы» — приводим к «вы»
+        self._record()
 
-    def stop(self):
+    def _record(self):
+        self.active = True
+        self.segment = threading.Thread(target=self._run, args=(self.session,), daemon=True, name="lecture")
+        self.segment.start()
+
+    def pause(self):
+        """Пауза: запись останавливается, текст сохраняется в файл (см. _run)."""
         self.active = False
+
+    def resume(self):
+        """Продолжить ту же лекцию: текст дописывается к прежнему, файл тот же."""
+        if not self.active:
+            if self.segment is not None:
+                self.segment.join(5)                     # прошлый отрезок должен дописать свой хвост
+            self._record()
+
+    stop = pause
+
+    def close(self):
+        """Крестик: лекция закончена — дописать перевод и сохранить окончательно (в фоне)."""
+        session = self.session
+        self.active = False
+
+        def work():
+            if self.segment is not None:
+                self.segment.join(30)
+            text, ru = self.text.strip(), ""
+            if text and self.lang == "en":
+                ru = self.live_tr.finish() if self.live_tr is not None else None
+                if not ru:                               # что-то не перевелось по ходу — весь текст заново
+                    try:
+                        ru = to_formal_you(self.app.translator.translate_long(
+                            text, online=self.app.settings["tr_online"]))
+                    except Exception as e:
+                        log("!! перевод:", e)
+                        ru = f"(не удалось перевести: {e})"
+            path = self._save(text, ru) if text else None
+            if self.session == session:
+                self.session += 1                        # поздние обновления этой лекции окну уже не нужны
+            self.app.ui("pod_closed", text, ru, str(path) if path else "")
+
+        threading.Thread(target=work, daemon=True, name="lecture-close").start()
 
     def _running(self, session: int) -> bool:
         return self.active and self.session == session
 
     # ---------- общий ход ----------
+    def _update(self, text: str, live: str):
+        """Окошку — текст лекции, а при переводе ещё и субтитры: русский и пока не переведённый английский."""
+        self._last = (text, live)
+        tr = self.live_tr
+        if tr is not None:
+            ru, pending = tr.view()
+            self.app.ui("pod_update", text, live, ru, pending)
+        else:
+            self.app.ui("pod_update", text, live)
+
     def _run(self, session: int):
-        text = ""
+        """Один отрезок записи — до паузы, конца видео или ошибки. Потом — сохранить то, что есть."""
         try:
             if self.source == "link":
                 self.app.asr.get(self.lang)
-                text = self._from_link(session)
+                self._from_link(session)
             else:
                 # звук начинаем слушать сразу; модель, если ещё не загружена, догрузится,
                 # пока звук копится в очереди — начало лекции не теряется
-                text = self._from_stream(session)
+                self._from_stream(session)
         except Exception as e:
             log("!! лекция:", e)
             self.app.ui("error", f"Не удалось обработать лекцию: {e}")
-        self.app.ui("lecture_ended")                     # кнопки/иконки — в «остановлено»
-        self._finish(text.strip())
-
-    def _finish(self, text: str):
-        if not text:
-            self.app.ui("pod_done", "", "", "")
+        if self.session != session:
             return
-        ru = ""
-        if self.lang == "en":
-            self.app.ui("pod_translating", text)
-            try:
-                ru = self.app.translator.translate_long(text, online=self.app.settings["tr_online"])
-            except Exception as e:
-                log("!! перевод:", e)
-                ru = f"(не удалось перевести: {e})"
-        path = self._save(text, ru)
-        self.app.ui("pod_done", text, ru, str(path) if path else "")
+        self.active = False
+        self.app.ui("lecture_ended")                     # пауза (сама — если видео кончилось)
+        self._update(self.text, "")
+        text = self.text.strip()
+        if text:                                         # сохраняем на каждой паузе — при сбое ничего не пропадёт
+            ru = self.live_tr.wait_idle(10) if self.live_tr is not None else ""
+            path = self._save(text, ru)
+            if path and self.session == session:
+                self.app.ui("pod_saved", str(path))
 
     def _save(self, text: str, ru: str):
         try:
             LECTURES_DIR.mkdir(parents=True, exist_ok=True)
-            stamp = dt.datetime.now().strftime("%Y-%m-%d %H-%M")
-            path = LECTURES_DIR / f"{stamp} {safe_filename(self.title)}.txt"
-            parts = [f"{self.title}", f"Записано: {dt.datetime.now():%d.%m.%Y %H:%M}", ""]
+            if self.path is None:
+                stamp = self.started_at.strftime("%Y-%m-%d %H-%M")
+                self.path = LECTURES_DIR / f"{stamp} {safe_filename(self.title)}.txt"
+            parts = [f"{self.title}", f"Записано: {self.started_at:%d.%m.%Y %H:%M}", ""]
             if ru:
                 parts += ["ПЕРЕВОД", "", ru, "", "", "ОРИГИНАЛ (EN)", "", text]
             else:
                 parts += [text]
-            path.write_text("\n".join(parts) + "\n", "utf-8")
-            log("лекция сохранена:", path)
-            return path
+            self.path.write_text("\n".join(parts) + "\n", "utf-8")
+            log("лекция сохранена:", self.path)
+            return self.path
         except Exception as e:
             log("!! не удалось сохранить лекцию:", e)
             return None
 
+    def _add_text(self, piece: str):
+        self.text = append_piece(self.text, piece, commands=False)
+        if self.live_tr is not None:
+            self.live_tr.update(self.text)               # переводятся целые предложения, а не куски
+
     def _stream_text(self, session: int, feed_audio):
         """Живое распознавание: feed_audio(q) кладёт звук в очередь, пока идёт запись."""
-        text = ""
-
         def on_commit(piece: str):
-            nonlocal text
             log("LEC»", piece)
-            text = append_piece(text, piece, commands=False)
+            self._add_text(piece)
 
         q: queue.Queue = queue.Queue()
         threading.Thread(target=feed_audio, args=(q, session), daemon=True, name="lecture-audio").start()
-        sr = StreamRecognizer(self.app.asr, self.lang, on_commit,
-                              lambda live: self.app.ui("pod_update", text, live), floor=3e-4)
+        sr = StreamRecognizer(self.app.asr, self.lang, on_commit, lambda live: self._update(self.text, live),
+                              floor=3e-4)
+        sr.STEP = 0.5            # чаще обновляем — фразы засчитываются (и уходят на перевод) раньше
+        sr.fast_step = 0.35
         if getattr(self.app, "vad", None) is not None:
             sr.vad = self.app.vad.new_stream()          # голос, а не музыка и шумы — по звучанию
         run_stream(q, sr, alive=lambda: self._running(session))
-        return text
+        return self.text
 
     def _from_stream(self, session: int) -> str:
         feed = self._feed_system if self.source == "system" else self._feed_app
@@ -881,18 +986,23 @@ class LectureListener:
     def _feed_system(self, q: queue.Queue, session: int):
         try:
             import soundcard as sc                    # при первом импорте сама готовит COM в этом потоке
+            from audio_input import fix_soundcard_silence
+            fix_soundcard_silence(sc.mediafoundation._Recorder)
         except Exception as e:
             log("!! soundcard:", e)
             self.app.ui("error", f"Не удалось захватить звук ноутбука: {e}")
             q.put(None)
             return
         ctypes.windll.ole32.CoInitializeEx(None, 0)   # а в каждом следующем потоке — это делаем мы
-        failures = 0
+        failures, gaps = 0, CAPTURE_GAPS[0]
         while self._running(session):
             try:
                 speaker = sc.default_speaker()
                 mic = sc.get_microphone(id=str(speaker.name), include_loopback=True)
-                with mic.recorder(samplerate=48000, channels=1, blocksize=1440) as rec:
+                # буфер Windows — 4 с, задержки он не добавляет (звук забираем, как только он есть). Пока грузится
+                # модель распознавания, этот поток не получает управления до 2 с: с прежним буфером (30 мс)
+                # звук за это время пропадал — терялось начало лекции (в журнале — по 19 пропусков на старте)
+                with mic.recorder(samplerate=48000, channels=1, blocksize=48000 * 4) as rec:
                     self.app.ui("tr_source", f"Слушаю весь звук: {speaker.name}")
                     failures, checked = 0, time.time()
                     while self._running(session):
@@ -912,6 +1022,8 @@ class LectureListener:
                     break
                 self.app.ui("tr_source", "переподключаюсь…")
                 time.sleep(1)
+        if CAPTURE_GAPS[0] > gaps:
+            log(f"!! пропусков звука ноутбука: {CAPTURE_GAPS[0] - gaps}")
         q.put(None)
 
     # ---------- одна программа ----------
@@ -940,6 +1052,8 @@ class LectureListener:
     def _from_link(self, session: int) -> str:
         import yt_dlp
         url = self.target
+        if self.link_audio is not None:                  # после паузы — звук уже скачан
+            return self._link_recorded(session, url, None)
         self.app.ui("tr_source", "Получаю сведения о видео…")
         opts = {"format": "bestaudio/best", "quiet": True, "no_warnings": True, "noplaylist": True}
         with yt_dlp.YoutubeDL(opts) as y:
@@ -998,34 +1112,37 @@ class LectureListener:
         return self._stream_text(session, feed)
 
     def _link_recorded(self, session: int, url: str, info: dict) -> str:
-        """Запись: скачиваем звук и распознаём кусками по ~25 с, быстрее реального времени."""
-        import yt_dlp
-        DOWNLOADS_DIR.mkdir(parents=True, exist_ok=True)
+        """Запись: скачиваем звук (один раз на лекцию) и распознаём кусками по ~25 с, быстрее реального
+        времени. Пауза останавливает на текущем месте; продолжение — с него же."""
+        if self.link_audio is None:
+            import yt_dlp
+            DOWNLOADS_DIR.mkdir(parents=True, exist_ok=True)
 
-        def progress(d):
-            if d.get("status") == "downloading" and d.get("total_bytes"):
-                self.app.ui("tr_source", f"Скачиваю звук: {d['downloaded_bytes'] * 100 // d['total_bytes']}%")
-            if not self._running(session):
-                raise yt_dlp.utils.DownloadCancelled("остановлено")
+            def progress(d):
+                if d.get("status") == "downloading" and d.get("total_bytes"):
+                    self.app.ui("tr_source", f"Скачиваю звук: {d['downloaded_bytes'] * 100 // d['total_bytes']}%")
+                if not self._running(session):
+                    raise yt_dlp.utils.DownloadCancelled("остановлено")
 
-        opts = {"format": "bestaudio/best", "quiet": True, "no_warnings": True, "noplaylist": True,
-                "outtmpl": str(DOWNLOADS_DIR / "%(id)s.%(ext)s"), "progress_hooks": [progress], "noprogress": True,
-                "concurrent_fragment_downloads": 4}
-        with yt_dlp.YoutubeDL(opts) as y:
-            info = y.extract_info(url, download=True)
-            path = y.prepare_filename(info)
-        try:
-            self.app.ui("tr_source", "Читаю звук…")
-            audio = np.concatenate(list(decode_audio(path)))
-        finally:
+            opts = {"format": "bestaudio/best", "quiet": True, "no_warnings": True, "noplaylist": True,
+                    "outtmpl": str(DOWNLOADS_DIR / "%(id)s.%(ext)s"), "progress_hooks": [progress],
+                    "noprogress": True, "concurrent_fragment_downloads": 4}
+            with yt_dlp.YoutubeDL(opts) as y:
+                info = y.extract_info(url, download=True)
+                path = y.prepare_filename(info)
             try:
-                os.remove(path)                       # звук больше не нужен
-            except OSError:
-                pass
+                self.app.ui("tr_source", "Читаю звук…")
+                self.link_audio, self.link_pos = np.concatenate(list(decode_audio(path))), 0
+            finally:
+                try:
+                    os.remove(path)                       # звук больше не нужен
+                except OSError:
+                    pass
+        audio = self.link_audio
         total = len(audio) / RATE
-        log(f"лекция «{self.title}»: {fmt_time(total)}")
+        log(f"лекция «{self.title}»: {fmt_time(total)}, с {fmt_time(self.link_pos / RATE)}")
 
-        text, pos, started = "", 0, time.time()
+        pos, started, done_before = self.link_pos, time.time(), self.link_pos
         levels = None
         while pos < len(audio) and self._running(session):
             end = min(len(audio), pos + int(RATE * 25))
@@ -1045,14 +1162,14 @@ class LectureListener:
                     words = []
                 piece = tidy(" ".join(w for w, _ in words).strip())
                 if piece and not is_filler(piece):
-                    text = append_piece(text, piece, commands=False)
-            pos = end
+                    self._add_text(piece)
+            pos = self.link_pos = end
             spent = time.time() - started
-            left = spent / max(pos, 1) * (len(audio) - pos)
+            left = spent / max(pos - done_before, 1) * (len(audio) - pos)
             self.app.ui("tr_source", f"{self.title} — обработано {fmt_time(pos / RATE)} из {fmt_time(total)}"
                                      f"  ·  осталось ≈ {fmt_time(left)}")
-            self.app.ui("pod_update", text, "")
-        return text
+            self._update(self.text, "")
+        return self.text
 
 
 # ─────────────────────────── главное окно ───────────────────────────
@@ -1104,8 +1221,13 @@ class App:
             p.level_source = lambda: self.dictation.level
         SOUNDS["on"] = self.settings.get("sounds", True)
         self.pod_closed = False
+        self.lec_open = False                   # лекция идёт (запись или пауза), окно — до крестика
         self.panel = LectureBubble(root, self.scale, on_close=lambda: self.ui("close_panel"),
-                                   on_copy=lambda: self.ui("copy_translation"), on_open=os.startfile)
+                                   on_copy=lambda: self.ui("copy_translation"), on_open=os.startfile,
+                                   on_pause=lambda: self.ui("lec_toggle"),
+                                   on_moved=lambda pos: self.settings.set("lec_pos", list(pos)))
+        if isinstance(self.settings.get("lec_pos"), list) and len(self.settings["lec_pos"]) == 2:
+            self.panel.pos = tuple(self.settings["lec_pos"])                  # куда окно перетащили в прошлый раз
 
         self.asr = Recognizers(lambda msg: self.ui("loading", msg))
         self.vad = None
@@ -1623,13 +1745,13 @@ class App:
         for box in (self.sys_box, self.app_box, self.link_box):
             box.pack_forget()
         {"system": self.sys_box, "app": self.app_box, "link": self.link_box}[s["src"]].pack(fill="x")
-        action = "перевести" if s["lec_lang"] == "en" else "сохранить"
         where = {"system": "весь звук ноутбука", "app": "одну программу", "link": "видео по ссылке"}[s["src"]]
         self.lec_hero.set_active(self.translating)
         self.lec_hero.set_text(
             title="Слушаю и перевожу" if s["lec_lang"] == "en" else "Слушаю и записываю",
-            subtitle=f"Источник — {where}. Нажмите Alt+X, чтобы начать; ещё раз — {action}.",
-            status=f"Идёт запись… Alt+X — остановить и {action}." if self.translating else "")
+            subtitle=f"Источник — {where}. Alt+X — начать, ещё раз — пауза; закончить — крестиком в окне лекции.",
+            status="Идёт запись… Alt+X — пауза." if self.translating else
+                   ("Пауза. Alt+X — продолжить, × в окне лекции — закончить." if self.lec_open else ""))
         self.mode_info.configure(text=self.tr_note or (
             "Живой перевод Google, нужен интернет — английский текст уходит в Google. "
             "Без интернета программа сама переводит офлайн."
@@ -1642,6 +1764,8 @@ class App:
             self.set_status("●  Идёт запись", C["rec"])
         elif self.translating:
             self.set_status("●  Слушаю лекцию", C["blue"])
+        elif self.lec_open:
+            self.set_status("●  Лекция на паузе", C["muted"])
         else:
             self.set_status("●  Готово к работе", C["ok"])
         try:
@@ -1764,34 +1888,39 @@ class App:
                 self.pill.show()
                 self.layout_overlays()
             self.set_status("Микрофон выключен", C["rec"])
-        elif kind == "pod_update":                  # английский текст вживую
-            if self.translating and not self.pod_closed:
+        elif kind == "pod_update":                  # текст лекции (и субтитры) вживую
+            if self.lec_open and self.panel.state != "saving":
                 self.panel.listening(*args)
-                self._show_panel()
-        elif kind == "pod_translating":
-            if not self.pod_closed:
-                self.panel.translating(args[0])
-                self._show_panel()
-        elif kind == "pod_done":
-            en, ru, path = args
-            if self.pod_closed or self.translating:
-                return
-            if en:
-                self.panel.done(en, ru, path)
-                self._show_panel()
-            else:
-                self.panel.hide()
-                self.layout_overlays()
-        elif kind == "lecture_ended":               # запись закончилась (сама или по Alt+X)
+                if not self.panel.visible:
+                    self._show_panel()
+        elif kind == "lecture_ended":               # отрезок записи кончился: пауза (Alt+X) или видео кончилось
             self.duck_restore()                     # вернуть громкость приглушённой программы
-            if self.translating:
+            if self.translating:                    # кончилось само — тоже пауза, окно остаётся
                 self.translating = False
+                if self.panel.state != "saving":
+                    self.panel.paused()
+                    self.panel.set_hint("Запись закончилась   ·   Alt+X — продолжить")
                 play(SOUND_POD_OFF)
                 self.refresh_controls()
+        elif kind == "pod_saved":                   # на паузе лекция сохранена в файл
+            if self.lec_open and self.panel.state == "paused":
+                self.panel.set_path(args[0])
+                self.panel.set_hint("Сохранено: Документы → Голосовой помощник → Лекции   ·   Alt+X — продолжить")
+                self.panel.refresh()
+        elif kind == "pod_closed":                  # крестик: перевод дописан, лекция сохранена
+            text, ru, path = args
+            self.lec_open = False
+            self.panel.hide()
+            self.layout_overlays()
+            self.refresh_controls()
+            if path:
+                self.set_status("Лекция сохранена: Документы → Голосовой помощник → Лекции", C["ok"])
+        elif kind == "lec_toggle":                  # кнопка «Пауза» / «Продолжить» в окне
+            self.toggle_translate()
         elif kind == "tr_source":
             self.tr_note = ""
-            action = "перевести" if self.panel.lang == "en" else "сохранить"
-            self.panel.set_hint(f"{args[0]}   ·   Alt+X — остановить и {action}")
+            if self.translating:
+                self.panel.set_hint(f"{args[0]}   ·   Alt+X — пауза")
             if self.panel.visible:
                 self.layout_overlays()
         elif kind == "tr_note":
@@ -1817,14 +1946,21 @@ class App:
         self.layout_overlays()
 
     def close_panel(self):
-        """✕ в окне подкаста: остановить запись (если идёт) и спрятать окно."""
-        self.pod_closed = True
+        """✕ в окне лекции: лекция закончена — дописать перевод, сохранить и спрятать окно (pod_closed)."""
+        if not self.lec_open:
+            self.panel.hide()
+            self.layout_overlays()
+            return
+        if self.panel.state == "saving":
+            return
         if self.translating:
             self.translating = False
-            self.podcast.stop()
             play(SOUND_POD_OFF)
-        self.panel.hide()
-        self.layout_overlays()
+        self.duck_restore()
+        self.panel.saving()
+        self.panel.set_hint("Дописываю перевод и сохраняю…")
+        self.panel.refresh()
+        self.podcast.close()
         self.refresh_controls()
 
     def copy_translation(self):
@@ -1865,15 +2001,31 @@ class App:
         self.refresh_controls()
 
     def toggle_translate(self):
-        """Alt+X: первое нажатие — слушать и записывать английский, второе — стоп и перевод."""
-        log("подкаст:", "стоп → перевод" if self.translating else "старт")
+        """Alt+X (или кнопка в окне): запись → пауза → продолжение той же лекции. Закончить — крестиком."""
+        if self.lec_open and self.panel.state == "saving":
+            return                                  # лекцию уже закрывают — дождёмся
         if self.translating:
+            log("подкаст: пауза")
             self.translating = False
-            self.podcast.stop()
-            self.panel.translating(self.panel.last_text)
+            self.podcast.pause()
+            self.duck_restore()
+            self.panel.paused()
+            self.panel.set_hint("Пауза   ·   Alt+X — продолжить")
             self._show_panel()
             play(SOUND_POD_OFF)
+        elif self.lec_open:
+            log("подкаст: продолжаю")
+            self.translating = True
+            src, target = self.podcast.source, self.podcast.target
+            if src == "app" and self.settings["duck"]:
+                self.podcast.boost = self.duck_start(*target)
+            self.panel.resumed()
+            self.panel.set_hint("Продолжаю…")
+            self._show_panel()
+            self.podcast.resume()
+            play(SOUND_POD_ON)
         else:
+            log("подкаст: старт")
             s = self.settings
             src, target = s["src"], None
             if src == "app":
@@ -1894,10 +2046,10 @@ class App:
             else:
                 title = "Слушаю весь звук"
             self.translating = True
+            self.lec_open = True
             self.pod_closed = False
             self.tr_note = ""
-            self.panel.follow = True
-            self.panel.src_title, self.panel.lang = title, s["lec_lang"]
+            self.panel.start_session(title, s["lec_lang"])
             self.panel.set_hint("Подключаюсь…")
             self.panel.listening("", "")
             self._show_panel()
@@ -1954,16 +2106,13 @@ class App:
         self.root.after(30000, self._restore_ducked)
 
     def dictation_lang(self) -> str:
-        """Язык диктовки. «Авто» — по раскладке клавиатуры в окне, куда вы печатаете."""
+        """Язык диктовки. «Авто» — начинаем с языка прошлой диктовки и сразу уточняем по голосу.
+        Раскладку клавиатуры не смотрим: при английской раскладке русская речь шла в английскую модель."""
         lang = self.settings["lang"]
         if lang != "auto":
             return lang
-        try:
-            thread = user32.GetWindowThreadProcessId(user32.GetForegroundWindow(), None)
-            layout = user32.GetKeyboardLayout(thread) & 0xFFFF
-            return "en" if layout in (0x0409, 0x0809, 0x1009, 0x0C09, 0x1409) else "ru"
-        except Exception:
-            return "ru"
+        items = getattr(self.history, "items", None)
+        return items[0].get("lang", "ru") if items and items[0].get("lang") in LANG_NAMES else "ru"
 
     def warn(self, text: str):
         """Сообщение, если окно скрыто — уведомлением у часов."""

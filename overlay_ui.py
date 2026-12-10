@@ -16,6 +16,7 @@ import numpy as np
 from PIL import Image, ImageDraw, ImageFilter, ImageFont
 
 user32, gdi32, kernel32 = ctypes.windll.user32, ctypes.windll.gdi32, ctypes.windll.kernel32
+winmm = ctypes.windll.winmm
 
 # ─────────────────────────── многослойное окно Windows ───────────────────────────
 
@@ -81,6 +82,10 @@ def _wndproc(hwnd, msg, wparam, lparam):
         if win is not None:
             if msg == 0x0021:                                   # WM_MOUSEACTIVATE — не забирать фокус
                 return 3                                        # MA_NOACTIVATE
+            if msg == 0x0201 and win.on_down:                   # WM_LBUTTONDOWN — начало перетаскивания
+                x, y = ctypes.c_short(lparam & 0xFFFF).value, ctypes.c_short((lparam >> 16) & 0xFFFF).value
+                win.on_down(x, y)
+                return 0
             if msg == 0x0202 and win.on_click:                  # WM_LBUTTONUP
                 x, y = ctypes.c_short(lparam & 0xFFFF).value, ctypes.c_short((lparam >> 16) & 0xFFFF).value
                 win.on_click(x, y)
@@ -126,7 +131,7 @@ class LayeredWindow:
         self.hwnd = user32.CreateWindowExW(ex, _CLASS, "overlay", 0x80000000, 0, 0, 1, 1,     # WS_POPUP
                                            None, None, kernel32.GetModuleHandleW(None), None)
         _handlers[self.hwnd] = self
-        self.on_click = self.on_wheel = self.on_move = None
+        self.on_click = self.on_wheel = self.on_move = self.on_down = None
         self.hover_hand = False
         self.visible = False
         self.img = None
@@ -344,6 +349,7 @@ class Bubble:
         bx1, by1 = bx0 + W, by0 + bubble_h
         img = self.shadow.make((total_w, total_h), (bx0, by0 + int(6 * s), bx1, by1 + int(6 * s)))
         self._body(img, (bx0, by0, bx1, by1))
+        self._canvas = img                       # наследник может положить на холст свой слой (не только рисовать)
         d = ImageDraw.Draw(img)
         self.content(d, bx0 + pad_x, by0 + pad_y + int(6 * s), W - 2 * pad_x, measure_only=False)
         self._draw_badge(img, (bx0 + bx1) // 2, margin)
@@ -458,6 +464,10 @@ class Bubble:
     def _start_tick(self):
         if not self._ticking:
             self._ticking = True
+            # точный таймер, пока окно видно: иначе Windows будит программу раз в 15,6 мс, и вместо
+            # 30 кадров в секунду выходило ~22 — анимация шла рывками
+            winmm.timeBeginPeriod(1)
+            self._next = time.perf_counter()
             self.root.after(self.tick_ms(), self._tick)
 
     def tick_ms(self) -> int:
@@ -467,13 +477,19 @@ class Bubble:
         """Анимация (пульсация точки и т. п.), пока окно видно."""
         if not self.win.visible:
             self._ticking = False
+            winmm.timeEndPeriod(1)
             return
         try:
             if self.animate() and self.alpha == 255 and not self._anim:
                 self.refresh()
         except Exception as e:                                  # noqa: BLE001
             print("overlay tick:", e, flush=True)
-        self.root.after(self.tick_ms(), self._tick)
+        # следующий кадр — по часам, а не «через N мс после этого»: время отрисовки не растягивает интервал
+        period, now = self.tick_ms() / 1000, time.perf_counter()
+        self._next += period
+        if self._next < now:                                    # отстали (процессор занят) — не догоняем пачкой
+            self._next = now + 0.002
+        self.root.after(max(1, int((self._next - now) * 1000)), self._tick)
 
     def animate(self) -> bool:
         """Сдвинуть анимацию на кадр; True — надо перерисовать."""
@@ -541,6 +557,7 @@ class DictationBubble(Bubble):
             self.level = 0.0
             self.words, self.committed, self.live, self._pending = [], "", "", None
             self.n_lines, self.anim_h, self.shift = 1, float(self.line_h), 0.0
+            self._cur = None                                   # курсор — сразу в начало, без «проезда»
         self.state = state
         if state != "problem":
             self.problem = ""
@@ -600,12 +617,14 @@ class DictationBubble(Bubble):
                                      [_norm_word(w) or w for w, _ in new], autojunk=False)
         born = [now] * len(new)
         since = [now - 10] * len(new)
+        glide: list = [None] * len(new)              # где слово было нарисовано (окошко Aqua — плавный сдвиг)
         for a, b, size in sm.get_matching_blocks():
             for k in range(size):
                 o = old[a + k]
                 born[b + k] = o[2]
                 since[b + k] = o[3] if o[1] == new[b + k][1] else now
-        self.words = [[w, st, born[i], since[i]] for i, (w, st) in enumerate(new)]
+                glide[b + k] = o[4] if len(o) > 4 else None
+        self.words = [[w, st, born[i], since[i], glide[i]] for i, (w, st) in enumerate(new)]
         self.committed, self.live = committed, live
 
     def show_all(self):
@@ -712,7 +731,7 @@ class DictationBubble(Bubble):
             if y <= -self.line_h or y >= text_h:
                 continue
             for x, i, _width in line:
-                w, style, born, since = shown[i]
+                w, style, born, since = shown[i][:4]
                 k = _ease((now - born) / self.FADE)
                 col = self.COLORS[style]
                 if style == "main":
@@ -781,6 +800,8 @@ class AquaBubble(DictationBubble):
     TICK_MS = 16
     SHARPEN = 0.35           # с — засчитанное слово из размытого становится чётким
     RADIUS = 22
+    GLIDE = 18               # скорость, с которой курсор и сдвинутые слова доезжают до места (~0,15 с)
+    TEXT_FRAME = 0.03        # с — не чаще перерисовываем проявляющийся текст
 
     def __init__(self, root, scale):
         super().__init__(root, scale)
@@ -790,9 +811,14 @@ class AquaBubble(DictationBubble):
         self.space = self.f_main.getlength(" ")
         self.anim_h = float(self.line_h)
         self._box_cache: dict = {}
+        self._glow_cache: dict = {}
         self._base = None                 # (ключ, картинка без курсора и значка, где курсор)
         self._moving = True
         self._growing = False
+        self._gliding = False             # слова ещё доезжают до своих мест
+        self._cur = None                  # где нарисован курсор (относительно текста) — едет за словами
+        self._t_render = time.perf_counter()
+        self._glide_k = 1.0
 
     # — слова появляются одно за другим, а не пачкой —
     def _apply(self, committed: str, live: str):
@@ -805,7 +831,7 @@ class AquaBubble(DictationBubble):
                 w[2] = t + i * step
 
     def tick_ms(self) -> int:
-        return 16 if self._growing else 33          # 60 кадров/с — пока окошко растёт, иначе хватает 30
+        return 16 if self._moving else 33           # 60 кадров/с — пока что-то движется, иначе хватает 30
 
     # — отрисовка —
     def _box(self, w: int, h: int) -> Image.Image:
@@ -860,43 +886,73 @@ class AquaBubble(DictationBubble):
             self.n_lines = len(lines)
         text_h = max(1, int(round(self.anim_h)))
         box_h = pad_top + text_h + pad_bot
-        canvas = (W + 2 * margin, badge_h // 2 + pad_top + self.MAX_LINES * self.line_h + pad_bot + 2 * margin)
+        # холст — по размеру окошка, а не «на 4 строки»: каждый кадр целиком уходит в Windows, и пустые
+        # пиксели над короткой фразой стоили столько же, сколько текст (окно прижато к низу — не прыгает)
+        canvas = (W + 2 * margin, badge_h // 2 + box_h + 2 * margin)
         bx0 = margin
         by1 = canvas[1] - margin
         by0 = by1 - box_h
 
-        # слова в движении (проявляются, становятся чёткими) — рисуем заново; иначе берём запомненное
-        settled = all((now - w[2]) >= self.FADE and (w[1] != "main" or (now - w[3]) >= self.SHARPEN)
-                      for w in shown)
+        now_p = time.perf_counter()
+        dt, self._t_render = min(0.1, now_p - self._t_render), now_p
+        self._glide_k = 1 - math.exp(-dt * self.GLIDE)       # одинаковая скорость при любой частоте кадров
+        # слова в движении (проявляются, становятся чёткими, доезжают) — рисуем заново; иначе берём запомненное
+        settled = not self._gliding and all(
+            (now - w[2]) >= self.FADE and (w[1] != "main" or (now - w[3]) >= self.SHARPEN) for w in shown)
         key = (tuple((w[0], w[1]) for w in shown), text_h, round(self.shift, 1), len(lines))
         target_h = max(1, min(self.MAX_LINES, len(lines))) * self.line_h
         self._growing = abs(self.shift) > 0.5 or abs(self.anim_h - target_h) > 0.5
         self._moving = not settled or self._growing or self._pending is not None
-        if settled and self._base is not None and self._base[0] == key:
+        # текст с размытием — самое дорогое: пока слова проявляются, перерисовываем его 30 раз в секунду
+        # (глазу хватает), а курсор и рост окошка — все 60
+        cached = self._base is not None and self._base[0] == key
+        if cached and (self._base[3] or (not settled and now_p - self._base[4] < self.TEXT_FRAME)):
             base, (x_end, y_last) = self._base[1], self._base[2]
         else:
             base, x_end, y_last = self._draw_base(canvas, shown, lines, text_w, text_h, bx0, by0, by1, g, now)
-            self._base = (key, base, (x_end, y_last)) if settled else None
+            self._base = (key, base, (x_end, y_last), settled, now_p)
         img = base.copy()
 
-        # курсор: синяя точка дышит в такт голосу; «уточняю» — фиолетовая
+        # курсор: синяя точка дышит в такт голосу; «уточняю» — фиолетовая. Не прыгает за словами, а доезжает
         if self.state in ("rec", "busy"):
             tx, ty = bx0 + pad_x, by0 + pad_top
-            cx = tx + (x_end + int(12 * s) if x_end else int(6 * s))
-            cy = ty + min(max(y_last, 0), text_h - self.line_h) + self.line_h * 0.5
+            target = (x_end + int(12 * s) if x_end else int(6 * s),
+                      min(max(y_last, 0), text_h - self.line_h) + self.line_h * 0.5)
+            if self._cur is None:
+                self._cur = list(target)
+            for c in (0, 1):
+                self._cur[c] += (target[c] - self._cur[c]) * self._glide_k
+                if abs(target[c] - self._cur[c]) < 0.3:
+                    self._cur[c] = target[c]
+            if self._cur != list(target):
+                self._moving = True
+            cx, cy = tx + self._cur[0], ty + self._cur[1]
             if self.state == "busy":
                 col, r = (167, 139, 250), 6 * s * (0.85 + 0.15 * self.pulse)
             else:
                 col, r = (59, 130, 246), 6 * s * (0.9 + 0.45 * self.level)
             a = int(150 + 105 * self.pulse) if self.ready or self.state == "busy" else 110
-            glow = Image.new("RGBA", (int(r * 6), int(r * 6)), (0, 0, 0, 0))
-            ImageDraw.Draw(glow).ellipse((r * 1.5, r * 1.5, r * 4.5, r * 4.5), fill=(*col, a // 2))
-            img.alpha_composite(glow.filter(ImageFilter.GaussianBlur(r * 0.8)), (int(cx - r * 3), int(cy - r * 3)))
+            glow = self._glow(r, col, a // 2)
+            img.alpha_composite(glow, (int(cx - glow.width / 2), int(cy - glow.height / 2)))
             d = ImageDraw.Draw(img)
             d.ellipse((cx - r, cy - r, cx + r, cy + r), fill=(*col, a))
             d.ellipse((cx - r * 0.45, cy - r * 0.75, cx + r * 0.25, cy - r * 0.15), fill=(255, 255, 255, a // 3))
         self._draw_badge(img, bx0 + W // 2, by0 - badge_h // 2)
         self.last_size = (canvas[0], badge_h // 2 + box_h + 2 * margin)
+        return img
+
+    def _glow(self, r: float, col: tuple, a: int) -> Image.Image:
+        """Свечение вокруг курсора: размытие — дорогое, поэтому запоминаем (радиус и яркость — ступеньками)."""
+        key = (round(r * 2), col, a // 6)
+        img = self._glow_cache.get(key)
+        if img is None:
+            r = key[0] / 2
+            img = Image.new("RGBA", (int(r * 6), int(r * 6)), (0, 0, 0, 0))
+            ImageDraw.Draw(img).ellipse((r * 1.5, r * 1.5, r * 4.5, r * 4.5), fill=(*col, key[2] * 6))
+            img = img.filter(ImageFilter.GaussianBlur(r * 0.8))
+            if len(self._glow_cache) > 200:
+                self._glow_cache.clear()
+            self._glow_cache[key] = img
         return img
 
     def _draw_base(self, canvas, shown, lines, text_w, text_h, bx0, by0, by1, g, now):
@@ -910,13 +966,25 @@ class AquaBubble(DictationBubble):
         ds, dsoft = ImageDraw.Draw(sharp), ImageDraw.Draw(soft)
         n = len(lines)
         x_end, y_last = 0.0, text_h - self.line_h + self.shift
-        any_soft = False
+        any_soft = gliding = False
         for li, line in enumerate(lines):
             y = text_h - (n - li) * self.line_h + self.shift
             if y <= -self.line_h or y >= text_h:
                 continue
             for x, i, width in line:
-                w, style, born, since = shown[i]
+                entry = shown[i]
+                w, style, born, since = entry[:4]
+                if len(entry) > 4:
+                    # слово сдвинулось в строке (модель поправила слово перед ним) — доезжает, а не прыгает;
+                    # на другую строку — сразу: переезд через всю строку выглядит хуже прыжка
+                    pos = entry[4]
+                    if pos is None or pos[1] != li:
+                        entry[4] = [float(x), li]
+                    elif abs(pos[0] - x) > 0.3:
+                        pos[0] += (x - pos[0]) * self._glide_k
+                        x, gliding = pos[0], True
+                    else:
+                        pos[0] = float(x)
                 k = _ease((now - born) / self.FADE) if now >= born else 0.0
                 if k <= 0:
                     continue
@@ -937,6 +1005,7 @@ class AquaBubble(DictationBubble):
                     ds.text((x, yy), w, font=self.f_main, fill=(*self.COLORS[style], int(255 * k)))
             if li == n - 1 and not line:                        # пустая строка после «новой строки»
                 x_end, y_last = 0.0, y
+        self._gliding = gliding
         layer = Image.new("RGBA", (text_w, text_h), (0, 0, 0, 0))
         small = sharp.resize((max(1, text_w // 3), max(1, text_h // 3)), Image.BILINEAR)
         glow = small.filter(ImageFilter.GaussianBlur(2.2 * s)).resize((text_w, text_h), Image.BILINEAR)
@@ -1048,7 +1117,7 @@ class CompactBubble(DictationBubble):
         total = max(0.0, x - self.space)
         self.target_xoff = max(0.0, total - area)
         now = time.time()
-        for (w, style, born, since), x0, ww in zip(shown, xs, widths, strict=True):
+        for (w, style, born, since, *_), x0, ww in zip(shown, xs, widths, strict=True):
             x = x0 - self.xoff
             if not ww or x + ww < 0 or x > area:
                 continue
@@ -1095,54 +1164,110 @@ class CompactBubble(DictationBubble):
 
 
 class LectureBubble(Bubble):
-    """Лекция: текст по ходу записи, затем перевод с оригиналом и кнопками. Окно кликабельно."""
-    WIDTH = 620
-    MAX_LINES = 7
+    """Окно лекции — как страница книги: весь текст остаётся, его можно листать колёсиком назад; новые слова
+    мягко проявляются по одному. Сверху — состояние, время записи и кнопки «Пауза», «Копировать», «×».
+    Окно можно перетащить мышкой; закрывается только крестиком."""
+    WIDTH = 480
+    MAX_LINES = 6
+    RADIUS = 24
+    FADE = 0.35              # с — новое слово проявляется
+    STAGGER = 0.045          # с — слова пачки появляются одно за другим
+    SCROLL_SPEED = 12        # как быстро строки доезжают при прокрутке (~0,25 с)
+    TICK_MS = 33
+    STATES = {               # состояние → (подпись, цвет точки, пульсирует)
+        "rec": ("Запись", (239, 68, 68), True),
+        "paused": ("Пауза", (245, 158, 11), False),
+        "saving": ("Сохраняю…", (167, 139, 250), True),
+        "idle": ("", (110, 112, 122), False),
+    }
 
-    def __init__(self, root, scale, on_close, on_copy, on_open):
+    def __init__(self, root, scale, on_close, on_copy, on_open, on_pause=lambda: None, on_moved=lambda pos: None):
         super().__init__(root, scale, clickable=True)
+        s = scale
+        self.f_main = _font("seguisb.ttf", int(15.5 * s))
+        self.f_head = _font("seguisb.ttf", int(13 * s))
+        self.f_chip = _font("seguisb.ttf", int(11.5 * s))
+        self.f_small = _font("segoeui.ttf", int(11 * s))
+        self.f_close = _font("segoeui.ttf", int(16 * s))
+        self.line_h = int(self.f_main.size * 1.5)
+        self.shadow = Shadow(18 * s, alpha=170)
         self.on_close, self.on_copy, self.on_open = on_close, on_copy, on_open
+        self.on_pause, self.on_moved = on_pause, on_moved
         self.win.on_click = self._click
         self.win.on_wheel = self._wheel
         self.win.on_move = self._move
+        self.win.on_down = self._down
         self.state = "idle"
-        self.runs: list[tuple[str, str]] = []
-        self.hint = ""
-        self.mode = ""
-        self.ru = ""
-        self.path = ""
         self.src_title = "Слушаю"
         self.lang = "en"
-        self.follow = True
-        self.scroll = 0                     # сколько строк прокручено вниз от начала
-        self.buttons: list[tuple[tuple[int, int, int, int], str]] = []
+        self.mode = ""
+        self.hint = ""
+        self.path = ""
         self.copied = False
         self.last_text = ""
+        self.copy_text = ""                 # что копирует кнопка: перевод, а без перевода — английский текст
+        self.words: list[list] = []         # [слово, стиль, когда появилось]
+        self.follow = True
+        self.scroll = 0.0                   # px: насколько текст пролистан от начала
+        self.yshift = 0.0                   # px: текст ещё доезжает после прокрутки
+        self._t_anim = time.perf_counter()
+        self.rec_started = 0.0              # время записи: пауза его останавливает
+        self.rec_total = 0.0
+        self.buttons: list[tuple[tuple[int, int, int, int], str]] = []
+        self.hover = None
+        self.pos = None                     # своё место на экране (перетащили мышкой) — левый верхний угол
+        self._drag = None
+        self._box_cache: dict = {}
+        self._max_scroll = 0.0
 
     # — состояния —
-    def listening(self, en: str, live: str):
-        self.state = "listening"
-        self.badge = (f"{self.src_title} · {self.lang.upper()}", "badge_red", True)
-        self.last_text = (en + " " + live).strip()
-        self.runs = [(en, "main"), (live, "live")] if (en or live) else [("Жду речь — слова появятся здесь…", "ph")]
-
-    def translating(self, en: str):
-        self.state = "translating"
-        self.badge = ("Перевожу…" if self.lang == "en" else "Сохраняю…", "badge_violet", True)
+    def start_session(self, title: str, lang: str):
+        """Новая лекция — с чистой страницы."""
+        self.src_title, self.lang = title, lang
+        self.words, self.copy_text, self.last_text, self.path = [], "", "", ""
+        self.follow, self.scroll, self.yshift = True, 0.0, 0.0
+        self.rec_total, self.rec_started = 0.0, time.time()
         self.hint = ""
-        self.runs = [(en, "live")]
+        self.state = "rec"
+
+    def listening(self, en: str, live: str, ru: str | None = None, pending: str = ""):
+        """Текст лекции вживую. ru — перевод по ходу (субтитры): белым — русский, серым — английский,
+        который ещё не переведён (последние фразы и живой хвост)."""
+        self.last_text = (en + " " + live).strip()
+        if ru is not None:
+            main, tail = ru, (pending + " " + live).strip()
+            self.copy_text = ru or en
+        else:
+            main, tail = en, live
+            self.copy_text = en
+        self._set_words([(main, "main"), (tail, "live")])
+
+    def paused(self):
+        if self.state == "rec":
+            self.rec_total += time.time() - self.rec_started
+        self.state = "paused"
+
+    def resumed(self):
+        if self.state != "rec":
+            self.rec_started = time.time()
+        self.state = "rec"
+
+    def saving(self):
+        if self.state == "rec":
+            self.rec_total += time.time() - self.rec_started
+        self.state = "saving"
+
+    # совместимость со старыми вызовами
+    def translating(self, en: str):
+        self.saving()
 
     def done(self, en: str, ru: str, path: str = ""):
-        self.state = "done"
-        self.follow, self.scroll, self.copied = False, 0, False
-        self.ru, self.path = (ru or en), path
-        if ru:
-            self.badge = ("Перевод готов", "badge_green", False)
-            self.runs = [(ru, "main"), ("\n\nОРИГИНАЛ", "label"), ("\n" + en, "orig")]
-        else:
-            self.badge = ("Текст лекции готов", "badge_green", False)
-            self.runs = [(en, "main")]
-        self.hint = ("Сохранено: Документы → Голосовой помощник → Лекции" if path else "") + "   ·   Alt+X — снова"
+        self.path = path or self.path
+        self.copy_text = ru or en
+        self.paused()
+
+    def set_path(self, path: str):
+        self.path = path
 
     def set_mode(self, text: str):
         self.mode = text
@@ -1156,68 +1281,263 @@ class LectureBubble(Bubble):
             self.refresh()
         self.root.after(1600, lambda: (setattr(self, "copied", False), self.visible and self.refresh()))
 
-    # — содержимое —
-    def _styles(self):
-        return {"main": {"font": self.f_main, "fill": PALETTE["white"]},
-                "live": {"font": self.f_main, "fill": PALETTE["grey"]},
-                "ph": {"font": self.f_main, "fill": PALETTE["dim"]},
-                "label": {"font": self.f_small_b, "fill": PALETTE["dim"]},
-                "orig": {"font": self.f_orig, "fill": PALETTE["grey"]}}
+    @property
+    def ru(self) -> str:                    # app.py копирует panel.ru
+        return self.copy_text
 
-    def content(self, d, x0, y0, width, measure_only):
+    # — слова: новые проявляются по одному, уже показанные не мигают —
+    @staticmethod
+    def _tokens(runs) -> list[tuple[str, str]]:
+        out = []
+        for text, style in runs:
+            for para in text.split("\n"):
+                out += [(w, style) for w in para.split(" ") if w]
+        return out
+
+    def _set_words(self, runs):
+        import difflib
+        new = self._tokens(runs)
+        old = self.words
+        now = time.time()
+        born: list[float | None] = [None] * len(new)
+        sm = difflib.SequenceMatcher(None, [_norm_word(w[0]) or w[0] for w in old],
+                                     [_norm_word(w) or w for w, _ in new], autojunk=False)
+        for a, b, size in sm.get_matching_blocks():
+            for k in range(size):
+                if old[a + k][1] == new[b + k][1]:
+                    born[b + k] = old[a + k][2]
+        fresh = [i for i, b in enumerate(born) if b is None]
+        step = min(self.STAGGER, 0.5 / max(1, len(fresh)))
+        for n, i in enumerate(fresh):
+            born[i] = now + n * step
+        self.words = [[w, st, born[i]] for i, (w, st) in enumerate(new)]
+
+    # — раскладка —
+    def _lines(self, width: float) -> list[list[tuple[float, int]]]:
+        """Строки: [(x, индекс слова)]."""
+        lines: list[list] = [[]]
+        x, space = 0.0, self.f_main.getlength(" ")
+        for i, (w, _st, _b) in enumerate(self.words):
+            ww = self.f_main.getlength(w)
+            if lines[-1] and x + space + ww > width:
+                lines.append([])
+                x = 0.0
+            if lines[-1]:
+                x += space
+            lines[-1].append((x, i))
+            x += ww
+        return lines
+
+    def _hint_lines(self, width: float) -> list[str]:
+        """Подсказка внизу; не влезает в строку — «Alt+X …» переносится на вторую, а не обрезается."""
+        if not self.hint:
+            return []
+        f = self.f_small
+        if f.getlength(self.hint) <= width:
+            return [self.hint]
+        head, sep, tail = self.hint.rpartition("   ·   ")
+        if not sep:
+            return [self._fit(self.hint, f, width)]
+        return [self._fit(head, f, width), self._fit(tail, f, width)] if head.strip() else [self._fit(tail, f, width)]
+
+    @staticmethod
+    def _fit(text: str, font, width: float) -> str:
+        if font.getlength(text) <= width:
+            return text
+        while text and font.getlength(text + "…") > width:
+            text = text[:-1]
+        return text.rstrip() + "…"
+
+    # — отрисовка —
+    def _box(self, w: int, h: int) -> Image.Image:
+        """Блок как тёмное стекло: еле заметный свет сверху, тонкая кромка и блик по верхнему краю."""
+        key = (w, h)
+        img = self._box_cache.get(key)
+        if img is None:
+            s = self.s
+            r = min(int(self.RADIUS * s), h // 2)
+            t = np.linspace(0, 1, h)[:, None, None]
+            top, bottom = np.array([30, 30, 36]), np.array([11, 11, 14])
+            grad = top * (1 - np.minimum(1, t * 2.2)) + bottom * np.minimum(1, t * 2.2)
+            img = Image.fromarray(np.repeat(grad, w, axis=1).astype(np.uint8), "RGB").convert("RGBA")
+            mask = Image.new("L", (w, h), 0)
+            ImageDraw.Draw(mask).rounded_rectangle((0, 0, w - 1, h - 1), r, fill=248)
+            img.putalpha(mask)
+            d = ImageDraw.Draw(img)
+            lw = max(1, int(s))
+            d.rounded_rectangle((0, 0, w - 1, h - 1), r, outline=(255, 255, 255, 26), width=lw)
+            d.line((r, 0, w - r, 0), fill=(255, 255, 255, 46), width=lw)
+            if len(self._box_cache) > 40:
+                self._box_cache.clear()
+            self._box_cache[key] = img
+        return img
+
+    def _chip(self, d, x1: float, y: float, label: str, action: str, icon: str = "") -> float:
+        """Кнопка-«таблетка» правым краем в x1; возвращает её левый край."""
         s = self.s
-        styles = self._styles()
-        lines = wrap_runs(self.runs, styles, width)
-        heights = [int(max(styles[st]["font"].size for _, st in ln) * 1.45) if ln else int(10 * s)
-                   for ln in lines]
-        total_lines = len(lines)
-        if self.follow:
-            self.scroll = max(0, total_lines - self.MAX_LINES)
-        self.scroll = max(0, min(self.scroll, max(0, total_lines - self.MAX_LINES)))
-        view = range(self.scroll, min(total_lines, self.scroll + self.MAX_LINES))
-        top_bar = int(26 * s)
-        hint_h = int(24 * s) if self.hint else 0
-        body_h = sum(heights[i] for i in view)
-        if measure_only:
-            return top_bar + body_h + hint_h
-        # верхняя строка: режим слева, кнопки справа
+        h = int(24 * s)
+        tw = self.f_chip.getlength(label) if label else 0
+        iw = int(9 * s) if icon else 0
+        w = int(tw + iw + (int(6 * s) if icon and label else 0) + 2 * int(10 * s)) if label else h
+        x0 = x1 - w
+        hot = self.hover == action
+        d.rounded_rectangle((x0, y, x1, y + h), h // 2, fill=(255, 255, 255, 34 if hot else 16))
+        col = (110, 231, 183, 255) if action == "copy" and self.copied else (226, 226, 232, 255)
+        cx = x0 + int(10 * s)
+        cy = y + h / 2
+        if icon == "pause":
+            bw, bh = 2.4 * s, 9 * s
+            d.rounded_rectangle((cx, cy - bh / 2, cx + bw, cy + bh / 2), bw / 2, fill=col)
+            d.rounded_rectangle((cx + 4.6 * s, cy - bh / 2, cx + 4.6 * s + bw, cy + bh / 2), bw / 2, fill=col)
+        elif icon == "play":
+            d.polygon([(cx, cy - 4.8 * s), (cx, cy + 4.8 * s), (cx + 8 * s, cy)], fill=col)
+        if label:
+            d.text((cx + iw + (int(6 * s) if icon else 0), cy), label, font=self.f_chip, fill=col, anchor="lm")
+        else:                                                  # × — круглая кнопка
+            d.text((x0 + h / 2, cy - s), "×", font=self.f_close, fill=(200, 200, 208, 255), anchor="mm")
+        self.buttons.append(((int(x0), int(y), int(x1), int(y + h)), action))
+        return x0
+
+    def render(self) -> Image.Image:
+        s = self.s
+        W = int(self.WIDTH * s)
+        m = int(40 * s)                                        # поле под тень
+        pad_x, pad_top, pad_bot = int(22 * s), int(16 * s), int(14 * s)
+        head_h, gap = int(26 * s), int(12 * s)
+        text_w = W - 2 * pad_x - int(8 * s)                    # справа — место под полосу прокрутки
+        lines = self._lines(text_w) if self.words else []
+        n_vis = max(1, min(self.MAX_LINES, len(lines)))
+        body_h = n_vis * self.line_h
+        hints = self._hint_lines(W - 2 * pad_x)
+        foot_h = (int(10 * s) + len(hints) * int(17 * s)) if hints else 0
+        box_h = pad_top + head_h + gap + body_h + foot_h + pad_bot
+        canvas = (W + 2 * m, box_h + 2 * m)
+        bx0, by0 = m, m
+        img = self.shadow.make(canvas, (bx0, by0 + int(8 * s), bx0 + W, by0 + box_h + int(8 * s)))
+        img.alpha_composite(self._box(W, box_h), (bx0, by0))
+        ov = Image.new("RGBA", canvas, (0, 0, 0, 0))     # полупрозрачное — на своём слое: ImageDraw не смешивает
+        d = ImageDraw.Draw(ov)
+
+        # шапка: точка состояния, «Запись · EN · 12:34», справа кнопки
         self.buttons = []
-        d.text((x0, y0), self.mode, font=self.f_small, fill=PALETTE["dim"])
-        x = x0 + width
-        items = [("×", "close")]
-        if self.state == "done":
-            if self.path:
-                items.append(("Открыть файл", "open"))
-            items.append(("Скопировано ✓" if self.copied else "Копировать", "copy"))
-        for label, action in items:
-            fnt = self.f_close if action == "close" else self.f_small_b
-            w = fnt.getlength(label)
-            x -= w
-            color = PALETTE["grey"] if action == "close" else PALETTE["link"]
-            d.text((x, y0 - (int(5 * s) if action == "close" else 0)), label, font=fnt, fill=color)
-            self.buttons.append(((int(x - 6 * s), int(y0 - 6 * s), int(x + w + 6 * s), int(y0 + 20 * s)), action))
-            x -= int(18 * s)
-        # текст
-        y = y0 + top_bar
-        for i in view:
-            xx = x0
-            line = lines[i]
-            if line and line[0][0].startswith(" "):
-                line = [(line[0][0].lstrip(), line[0][1])] + line[1:]
-            for piece, st in line:
-                d.text((xx, y), piece, font=styles[st]["font"], fill=styles[st]["fill"])
-                xx += styles[st]["font"].getlength(piece)
-            y += heights[i]
-        if total_lines > self.MAX_LINES:                      # тонкая полоса прокрутки справа
-            track_h = body_h
-            bar_h = max(int(20 * s), track_h * self.MAX_LINES // total_lines)
-            bar_y = y0 + top_bar + (track_h - bar_h) * self.scroll // max(1, total_lines - self.MAX_LINES)
-            bx = x0 + width + int(14 * s)
-            d.rounded_rectangle((bx, bar_y, bx + int(3 * s), bar_y + bar_h), int(2 * s), fill=(255, 255, 255, 50))
-        if self.hint:
-            d.text((x0, y + int(6 * s)), self.hint, font=self.f_small, fill=PALETTE["dim"])
-            y += hint_h
-        return y - y0
+        hy = by0 + pad_top
+        label, col, pulsing = self.STATES.get(self.state, self.STATES["idle"])
+        cx, cy = bx0 + pad_x + int(5 * s), hy + head_h / 2
+        a = int(140 + 115 * self.pulse) if pulsing else 255
+        if pulsing:
+            glow = Image.new("RGBA", (int(24 * s), int(24 * s)), (0, 0, 0, 0))
+            ImageDraw.Draw(glow).ellipse((7 * s, 7 * s, 17 * s, 17 * s), fill=(*col, int(a * 0.5)))
+            img.alpha_composite(glow.filter(ImageFilter.GaussianBlur(3 * s)), (int(cx - 12 * s), int(cy - 12 * s)))
+        r = 4.5 * s
+        d.ellipse((cx - r, cy - r, cx + r, cy + r), fill=(*col, a))
+        x1 = bx0 + W - pad_x + int(4 * s)
+        x1 = self._chip(d, x1, hy + (head_h - int(24 * s)) / 2, "", "close") - int(6 * s)
+        if self.copy_text:
+            x1 = self._chip(d, x1, hy + (head_h - int(24 * s)) / 2,
+                            "Скопировано ✓" if self.copied else "Копировать", "copy") - int(6 * s)
+        if self.state == "rec":
+            x1 = self._chip(d, x1, hy + (head_h - int(24 * s)) / 2, "Пауза", "pause", "pause") - int(6 * s)
+        elif self.state == "paused":
+            x1 = self._chip(d, x1, hy + (head_h - int(24 * s)) / 2, "Продолжить", "pause", "play") - int(6 * s)
+        if self.path and self.state == "paused":
+            x1 = self._chip(d, x1, hy + (head_h - int(24 * s)) / 2, "Файл", "open") - int(6 * s)
+        sec = self.rec_total + (time.time() - self.rec_started if self.state == "rec" else 0)
+        title = f"{label} · {self.lang.upper()}" if label else self.lang.upper()
+        tx = cx + int(12 * s)
+        title = self._fit(title, self.f_head, x1 - tx - int(60 * s))
+        d.text((tx, cy), title, font=self.f_head, fill=(236, 236, 240, 255), anchor="lm")
+        tw = self.f_head.getlength(title)
+        timer = f"{int(sec) // 60}:{int(sec) % 60:02d}"
+        d.text((tx + tw + int(8 * s), cy), timer, font=self.f_head, fill=(128, 130, 140, 255), anchor="lm")
+
+        # текст — страница: весь текст на месте, видно последние строки (или пролистанное место)
+        ty = hy + head_h + gap
+        total_h = len(lines) * self.line_h
+        self._max_scroll = max(0.0, total_h - body_h)
+        if self.follow:
+            target = self._max_scroll
+            if target > self.scroll:                           # новая строка — поднимается плавно
+                self.yshift += target - self.scroll
+            self.scroll = target
+        self.scroll = max(0.0, min(self.scroll, self._max_scroll))
+        self.yshift = max(-body_h, min(body_h, self.yshift))
+        layer = Image.new("RGBA", (text_w, body_h), (0, 0, 0, 0))
+        ld = ImageDraw.Draw(layer)
+        now = time.time()
+        colors = {"main": (244, 244, 247), "live": (138, 140, 152), "ph": (110, 112, 122)}
+        if not self.words:
+            ld.text((0, 0), "Жду речь — слова появятся здесь…", font=self.f_main, fill=(*colors["ph"], 255))
+        for li, line in enumerate(lines):
+            y = li * self.line_h - self.scroll + self.yshift
+            if y <= -self.line_h or y >= body_h:
+                continue
+            for x, i in line:
+                w, st, born = self.words[i]
+                k = _ease((now - born) / self.FADE) if now >= born else 0.0
+                if k <= 0:
+                    continue
+                col = colors.get(st, colors["main"])
+                ld.text((x, y + (1 - k) * 4 * s), w, font=self.f_main, fill=(*col, int(255 * k)))
+        fade = min(body_h // 2, int(16 * s))
+        a_ = np.asarray(layer).copy()
+        ramp = np.linspace(0.0, 1.0, fade, dtype=np.float32)
+        if self.scroll - self.yshift > 1:                      # сверху есть ещё текст — край растворяется
+            a_[:fade, :, 3] = (a_[:fade, :, 3] * ramp[:, None]).astype(np.uint8)
+        if self.scroll < self._max_scroll - 1:                 # снизу тоже (пролистали назад)
+            a_[-fade:, :, 3] = (a_[-fade:, :, 3] * ramp[::-1, None]).astype(np.uint8)
+        img.alpha_composite(Image.fromarray(a_, "RGBA"), (bx0 + pad_x, ty))
+        if self._max_scroll > 0:                               # тонкая полоса прокрутки
+            bar_h = max(int(18 * s), body_h * body_h / total_h)
+            bar_y = ty + (body_h - bar_h) * (self.scroll / self._max_scroll)
+            sx = bx0 + W - pad_x + int(6 * s)
+            d.rounded_rectangle((sx, bar_y, sx + int(3 * s), bar_y + bar_h), int(2 * s), fill=(255, 255, 255, 44))
+
+        # подвал: источник, прогресс, подсказка
+        fy = ty + body_h + int(10 * s)
+        for i, line in enumerate(hints):
+            d.text((bx0 + pad_x, fy + i * int(17 * s)), line, font=self.f_small, fill=(112, 114, 124, 255))
+        img.alpha_composite(ov)
+        self.origin = (bx0, by0)
+        self.last_size = canvas
+        return img
+
+    # — показ: своё место (перетащили) или по центру внизу —
+    def refresh(self):
+        img = self.render()
+        left, top, right, bottom = work_area()
+        w, h = img.size
+        m = int(40 * self.s)
+        if self.pos is not None:                               # левый верхний угол блока; не уходим за экран
+            x = min(max(self.pos[0], left), right - (w - 2 * m)) - m
+            y = min(max(self.pos[1], top), bottom - (h - 2 * m)) - m
+        else:
+            x = (left + right - w) // 2
+            y = bottom - h - self.bottom_offset + m
+        self.win.update(img, x, y, self.alpha)
+
+    def relayout(self, bottom_offset: int):
+        self.bottom_offset = bottom_offset
+        if self.visible:
+            self.refresh()
+
+    # — анимация —
+    def animate(self) -> bool:
+        now = time.perf_counter()
+        dt, self._t_anim = min(0.1, now - self._t_anim), now
+        moving = bool(self.yshift)
+        if moving:
+            self.yshift *= math.exp(-dt * self.SCROLL_SPEED)
+            if abs(self.yshift) < 0.5:
+                self.yshift = 0.0
+        self.pulse = 0.575 + 0.425 * math.cos(now * 4.2)
+        t = time.time()
+        fading = any(t - w[2] < self.FADE for w in self.words[-60:])
+        return True if (moving or fading or self.state in ("rec", "saving")) else False
+
+    def tick_ms(self) -> int:
+        t = time.time()
+        busy = self.yshift or any(t - w[2] < self.FADE for w in self.words[-60:])
+        return 16 if busy else self.TICK_MS
 
     # — мышь —
     def _hit(self, x, y):
@@ -1226,24 +1546,55 @@ class LectureBubble(Bubble):
                 return action
         return None
 
+    def _down(self, x, y):
+        if self._hit(x, y) is None:                            # не по кнопке — тащим окно
+            pt = wintypes.POINT()
+            user32.GetCursorPos(ctypes.byref(pt))
+            m = int(40 * self.s)
+            self._drag = (pt.x, pt.y, self.win.pos[0] + m, self.win.pos[1] + m, False)
+            user32.SetCapture(self.win.hwnd)
+
+    def _move(self, x, y):
+        if self._drag:
+            pt = wintypes.POINT()
+            user32.GetCursorPos(ctypes.byref(pt))
+            sx, sy, bx, by, moved = self._drag
+            dx, dy = pt.x - sx, pt.y - sy
+            if moved or abs(dx) + abs(dy) > 4:
+                self._drag = (sx, sy, bx, by, True)
+                self.pos = (bx + dx, by + dy)
+                m = int(40 * self.s)
+                if self.win.img is not None:
+                    self.win.update(self.win.img, self.pos[0] - m, self.pos[1] - m, self.alpha)
+            return
+        hot = self._hit(x, y)
+        self.win.hover_hand = hot is not None
+        if hot != self.hover:
+            self.hover = hot
+            self.refresh()
+
     def _click(self, x, y):
+        if self._drag:
+            moved = self._drag[4]
+            self._drag = None
+            user32.ReleaseCapture()
+            if moved:
+                self.on_moved(self.pos)
+                self.refresh()
+                return
         action = self._hit(x, y)
         if action == "close":
             self.on_close()
         elif action == "copy":
             self.on_copy()
+        elif action == "pause":
+            self.on_pause()
         elif action == "open" and self.path:
             self.on_open(self.path)
 
-    def _move(self, x, y):
-        self.win.hover_hand = self._hit(x, y) is not None
-
     def _wheel(self, delta: int):
-        self.scroll += -1 if delta > 0 else 1
-        self.follow = False
+        before = self.scroll
+        self.scroll = max(0.0, min(self._max_scroll, self.scroll - (delta / 120) * self.line_h * 2))
+        self.yshift += self.scroll - before
+        self.follow = self.scroll >= self._max_scroll - 1      # долистали до конца — снова следим за текстом
         self.refresh()
-
-    def relayout(self, bottom_offset: int):
-        self.bottom_offset = bottom_offset
-        if self.visible:
-            self.refresh()
